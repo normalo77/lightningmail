@@ -1,0 +1,16 @@
+# Mail-to-Blockchain bot config (e.g. chain@lightningmail.app, max 80 UTF-8 bytes)
+relay_url: https://relay.lightningmail.app
+account: chain
+domain: lightningmail.app
+key_file: /var/lib/bmail/chainbot/chain.key
+db_path: /var/lib/bmail/chainbot/jobs.db
+max_fee_sats: 20000
+poll_seconds: 15
+fee_api: https://mempool.space/api/v1/fees/recommended
+explorer_base: https://mempool.space/tx/
+# Optional: restrict to specific sender pubkeys (hex); leave empty for public use
+allowed_senders: []
+lnd:
+  rest_host: 127.0.0.1:8080
+  macaroon_path: /var/lib/lnd/data/chain/bitcoin/mainnet/admin.macaroon
+  network: mainnet

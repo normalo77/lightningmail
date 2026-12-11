@@ -1,0 +1,592 @@
+openapi: 3.1.0
+info:
+  title: lightningmail Relay & OIDC API
+  version: 1.0.6
+  license:
+    name: MIT
+    url: https://github.com/normalo77/lightningmail/blob/main/LICENSE
+  description: >
+    HTTP API of a lightningmail relay (relayd): zero-knowledge encrypted mail transport
+    with Bitcoin Lightning keysend postage, 1 MiB chunked blob/drive storage, LUD-16 wallet
+    top-up/withdrawal, and built-in OpenID Connect (OIDC) Identity Provider with 1-click
+    satoshi micro-paywalls.
+servers:
+  - url: https://relay-a.lightningmail.app
+    description: Public Regtest Sandbox Relay A (auto-credits 10,000 test sats on account creation)
+  - url: https://relay-b.lightningmail.app
+    description: Public Regtest Sandbox Relay B (federation peer)
+  - url: https://relay.lightningmail.app
+    description: Mainnet Light Relay
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Session token obtained from POST /v1/auth
+  schemas:
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+paths:
+  /health:
+    get:
+      summary: Relay health, network mode, postage rates, and exchange rate snapshot
+      responses:
+        "200":
+          description: Relay status JSON (network, currencies, byte_porto_meur_per_mb, rate_meur_per_btc, spool)
+  /v1/account:
+    post:
+      summary: Create a new mailbox account
+      description: >
+        Registers a mailbox name bound to a 33-byte compressed secp256k1 public key.
+        On regtest relays, new accounts automatically receive 10,000 test satoshis (10,000,000 msat).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, pubkey]
+              properties:
+                name:
+                  type: string
+                  pattern: "^[a-z0-9][a-z0-9._-]{1,31}$"
+                pubkey:
+                  type: string
+                  description: 33-byte compressed secp256k1 public key (66 hex chars)
+      responses:
+        "200":
+          description: Account created
+        "400":
+          description: Invalid name or public key
+        "409":
+          description: Account name already taken or reserved
+  /v1/auth:
+    post:
+      summary: Authenticate with BIP340 Schnorr signature and obtain a Bearer token
+      description: >
+        Verifies a 64-byte BIP340 Schnorr signature over sha256("bmail-auth-v1:" + pubkey_hex).
+        Pass address="" for automatic account discovery via recipient hash.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pubkey_hex, sig]
+              properties:
+                address:
+                  type: string
+                  description: Local account name, or empty string for automatic lookup by pubkey
+                pubkey_hex:
+                  type: string
+                  description: 33-byte compressed secp256k1 public key (66 hex chars)
+                sig:
+                  type: string
+                  description: 64-byte BIP340 Schnorr signature (128 hex chars)
+      responses:
+        "200":
+          description: Bearer token and resolved account address
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token:
+                    type: string
+                  address:
+                    type: string
+        "401":
+          description: Invalid signature or unknown account
+  /v1/profile/{address}:
+    get:
+      summary: Look up recipient public key and postage rates (local or federated via DNS _bmail._tcp)
+      parameters:
+        - name: address
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Local account name or full name@domain
+      responses:
+        "200":
+          description: Recipient profile
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  address:
+                    type: string
+                  pubkey:
+                    type: string
+                  foreign_sats:
+                    type: integer
+                  welcome_sats:
+                    type: integer
+        "404":
+          description: Account or remote relay not found
+        "429":
+          description: Public lookup rate limit exceeded
+  /v1/balance:
+    get:
+      summary: Get current mailbox balance in millisatoshis
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Balance JSON
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  balance_msat:
+                    type: integer
+                  currency:
+                    type: string
+                    example: btc
+  /v1/send:
+    post:
+      summary: Send an encrypted LM1 binary envelope with Lightning postage
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: to
+          in: query
+          required: true
+          schema:
+            type: string
+          description: Recipient address (name@domain)
+        - name: tip_sats
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 5000
+          description: Optional satoshi enclosure added on top of postage
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+              description: Signed LM1 binary TLV envelope
+      responses:
+        "200":
+          description: Delivered immediately
+        "202":
+          description: Queued in outbound retry spool (remote peer temporarily offline)
+        "402":
+          description: Insufficient mailbox balance
+  /v1/inbox:
+    get:
+      summary: Fetch encrypted messages from the inbox (newest first, DESC)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: after
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 0
+          description: Return messages with seq > after
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 50
+      responses:
+        "200":
+          description: List of encrypted envelopes (timelocked messages are hidden until hold_until)
+  /v1/outbox:
+    get:
+      summary: Inspect messages currently queued in the outbound retry spool
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Pending spool entries
+  /v1/receipts:
+    get:
+      summary: Fetch delivery/fetch receipts for sent messages
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Receipt records
+  /v1/blob:
+    post:
+      summary: Upload an encrypted attachment chunk or Drive blob
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: kind
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [mail, drive]
+            default: mail
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: Blob stored (returns sha256 hex)
+        "402":
+          description: Insufficient balance for byte-postage
+    delete:
+      summary: Release a Drive blob reference owned by the caller
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sha]
+              properties:
+                sha:
+                  type: string
+      responses:
+        "200":
+          description: Reference removed
+  /v1/blob/{sha}:
+    get:
+      summary: Download an encrypted blob by SHA-256 hex hash
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: sha
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Raw encrypted blob bytes
+        "404":
+          description: Blob not found or unauthorized
+  /v1/porto/quote:
+    post:
+      summary: Read-only byte-postage quote for a logical attachment size (§30.2)
+      description: >-
+        Prices one chunked attachment of the given logical total size (the
+        manifest is the single taxable unit; slices stay in the free tier).
+        No booking, no storage — the client asks before uploading/sending.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [bytes]
+              properties:
+                bytes:
+                  type: integer
+                  format: int64
+                  minimum: 0
+                  description: Logical attachment size in bytes
+      responses:
+        "200":
+          description: >-
+            {bytes, fee_msat, fee_sats, rate_meur_per_btc, staffel} — staffel
+            is the same schedule object as /health byte_porto_staffel
+        "400":
+          description: bytes missing or negative
+        "503":
+          description: No exchange rate — quote unavailable
+  /v1/drive/usage:
+    get:
+      summary: Get encrypted Drive quota and current usage
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Drive usage and available quota tiers
+  /v1/drive/buy:
+    post:
+      summary: Purchase additional Drive storage quota from mailbox balance
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [gb]
+              properties:
+                gb:
+                  type: integer
+      responses:
+        "200":
+          description: Quota upgraded
+        "402":
+          description: Insufficient balance
+  /v1/state:
+    get:
+      summary: Fetch encrypted star-topology device sync document (self-ECIES)
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Current version and ciphertext
+    put:
+      summary: Update encrypted device sync document with optimistic concurrency (expect_version)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expect_version, ciphertext]
+              properties:
+                expect_version:
+                  type: integer
+                ciphertext:
+                  type: string
+      responses:
+        "200":
+          description: State saved
+        "409":
+          description: Version conflict (merge and retry)
+  /v1/statement:
+    get:
+      summary: Export hash-chained account ledger statement (JSON or CSV)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: fmt
+          in: query
+          schema:
+            type: string
+            enum: [json, csv]
+            default: json
+        - name: from
+          in: query
+          schema:
+            type: string
+          description: Optional ISO date filter
+        - name: to
+          in: query
+          schema:
+            type: string
+          description: Optional ISO date filter
+      responses:
+        "200":
+          description: Tamper-evident hash-chained ledger entries
+  /v1/topup:
+    post:
+      summary: Create a Lightning BOLT11 invoice to top up mailbox balance
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount_sats]
+              properties:
+                amount_sats:
+                  type: integer
+                  minimum: 1
+                  maximum: 10000000
+      responses:
+        "200":
+          description: BOLT11 invoice
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  payment_request:
+                    type: string
+                  r_hash:
+                    type: string
+                  amount_sats:
+                    type: integer
+  /v1/withdraw:
+    post:
+      summary: Pay an external Lightning BOLT11 invoice from mailbox balance
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [payment_request]
+              properties:
+                payment_request:
+                  type: string
+      responses:
+        "200":
+          description: Payment settled
+        "402":
+          description: Insufficient balance
+  /.well-known/lnurlp/{name}:
+    get:
+      summary: LUD-16 Lightning Address endpoint for topping up a mailbox
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: amount
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1000
+            maximum: 10000000000
+          description: Optional amount in millisatoshis to request a BOLT11 invoice
+      responses:
+        "200":
+          description: LUD-06/LUD-16 metadata or BOLT11 invoice JSON
+  /.well-known/openid-configuration:
+    get:
+      summary: OpenID Connect Discovery document
+      responses:
+        "200":
+          description: OIDC provider metadata (authorization_endpoint, token_endpoint, userinfo_endpoint, jwks_uri)
+  /oidc/jwks:
+    get:
+      summary: JSON Web Key Set (ES256 / P-256 public signing key)
+      responses:
+        "200":
+          description: JWKS JSON
+  /oidc/auth:
+    get:
+      summary: Start OIDC Authorization Code + PKCE (S256) flow with optional satoshi micro-paywall
+      description: >
+        Supports stateless public clients without pre-registration: any https:// origin
+        (or http://localhost) is accepted as client_id when redirect_uri shares the exact same origin.
+      parameters:
+        - name: response_type
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [code]
+        - name: client_id
+          in: query
+          required: true
+          schema:
+            type: string
+          description: Relying Party origin (e.g. https://example.com) or pre-registered client ID
+        - name: redirect_uri
+          in: query
+          required: true
+          schema:
+            type: string
+          description: Callback URL on the same origin as client_id
+        - name: scope
+          in: query
+          required: true
+          schema:
+            type: string
+            example: openid email
+        - name: code_challenge
+          in: query
+          required: true
+          schema:
+            type: string
+          description: Base64url(SHA-256(code_verifier))
+        - name: code_challenge_method
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [S256]
+        - name: state
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: nonce
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: pay_sats
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 1000000
+          description: Optional 1-click micro-paywall amount in satoshis
+        - name: pay_item
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Optional item identifier embedded in the signed bmail claim
+        - name: pay_to
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Optional local recipient account credited with pay_sats
+      responses:
+        "302":
+          description: Redirects user to the relay login and consent UI
+        "400":
+          description: Invalid OIDC or PKCE parameters
+  /oidc/token:
+    post:
+      summary: Exchange single-use authorization code + PKCE verifier for ES256 id_token and access_token
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [grant_type, code, client_id, redirect_uri, code_verifier]
+              properties:
+                grant_type:
+                  type: string
+                  enum: [authorization_code]
+                code:
+                  type: string
+                client_id:
+                  type: string
+                redirect_uri:
+                  type: string
+                code_verifier:
+                  type: string
+      responses:
+        "200":
+          description: OIDC tokens including ES256-signed id_token with bmail cryptographic proof claim
+        "400":
+          description: Invalid, expired, or replayed code or PKCE mismatch
+  /oidc/userinfo:
+    get:
+      summary: Fetch OIDC user claims (including bmail pubkey/proof and payment fields)
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: UserInfo JSON
+        "401":
+          description: Invalid or expired access token
